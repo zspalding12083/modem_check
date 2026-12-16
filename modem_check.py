@@ -7,6 +7,7 @@ Commands:
   note TEXT [--at T]   add a manual timeline note (e.g. "Tech visit")
   report [--since D] [--until D] [-o FILE] [--pdf]   write an HTML (and PDF) report
   check                log in and print a short status summary (no DB writes)
+  reboot [--yes]       reboot the modem now (asks first unless --yes)
 """
 import argparse
 import base64
@@ -56,11 +57,24 @@ DEFAULTS = {
         "snr_drop_db": "4",                            # report SNR/MER drops at least this big (SB8200 reports SNR in ~3 dB steps)
     },
     "storage": {"db": "data/modem.db", "reports": "reports"},
+    # Reboot the modem when it is stuck: every upstream channel unlocked and the ping test failing,
+    # in every full run for at least stuck_min minutes. mode: off | dry-run (log what it would do) | on.
+    "autoreboot": {"mode": "off", "stuck_min": "10", "min_interval_min": "120", "max_per_day": "3"},
+    # Email alerts, handed to the local mail system (Postfix's sendmail), which queues them while the
+    # line is down. email_to empty = no alerts.
+    "alerts": {"email_to": "", "email_from": "", "sendmail": "/usr/sbin/sendmail", "repeat_hours": "6"},
 }
+
+# Settings the dashboard can change. They are stored in the database and override config.ini.
+DB_SETTINGS = {("autoreboot", "mode"), ("alerts", "email_to"), ("alerts", "email_from")}
+AUTOREBOOT_MODES = ("off", "dry-run", "on")
 
 # getter.xml function codes used by the SB8200 (firmware AC01.01.008_122722_8200.03.07.733) web UI
 FUN_GLOBAL, FUN_US_OFDMA, FUN_DS_OFDM, FUN_DS_QAM, FUN_US_QAM, FUN_EVENTLOG, FUN_DS_CODEWORDS = 1, 6, 9, 10, 11, 13, 19
 FUN_LOGIN, FUN_LOGOUT = 15, 16
+# setter.xml fun 8 is the Reboot button on Cmconfiguration.html. Fun 7, next to it, is "Restore factory
+# defaults": never send it.
+FUN_REBOOT = 8
 
 
 def load_config(path):
@@ -171,6 +185,14 @@ class Modem:
             self.s.post(self.base + "/xml/setter.xml", data={"token": self._token(), "fun": FUN_LOGOUT}, timeout=15)
         except Exception:
             pass
+
+    def reboot(self):
+        """Log in and press Reboot. The modem drops off the network for a few minutes."""
+        assert FUN_REBOOT == 8  # 7 would be a factory reset
+        self.login()
+        r = self.s.post(self.base + "/xml/setter.xml", data={"token": self._token(), "fun": FUN_REBOOT}, timeout=30)
+        r.raise_for_status()
+        return r.text.strip()
 
     def fetch_all(self):
         """Returns {fun: xml_text} for every page we record."""
@@ -440,6 +462,9 @@ CREATE TABLE IF NOT EXISTS speedtests (
     down_bytes INTEGER, up_bytes INTEGER, error TEXT
 );
 CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, ts TEXT, text TEXT, added TEXT);
+CREATE TABLE IF NOT EXISTS reboots (id INTEGER PRIMARY KEY, ts TEXT, mode TEXT, reason TEXT, result TEXT);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY, ts TEXT, to_addr TEXT, subject TEXT, result TEXT);
 CREATE INDEX IF NOT EXISTS ds_poll ON downstream(poll_id);
 CREATE INDEX IF NOT EXISTS us_poll ON upstream(poll_id);
 """
@@ -499,6 +524,54 @@ def record_pings(cfg, db, source):
     return out
 
 
+def apply_settings(cfg, db):
+    """Overlay the dashboard's saved settings (settings table) onto cfg."""
+    for key, value in db.execute("SELECT key, value FROM settings"):
+        section, _, name = key.partition(".")
+        if (section, name) in DB_SETTINGS:
+            cfg[section][name] = value
+    return cfg
+
+
+def save_setting(db, section, name, value):
+    if (section, name) not in DB_SETTINGS:
+        raise KeyError(f"{section}.{name} can't be set from the dashboard")
+    db.execute("INSERT INTO settings (key, value, updated) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE"
+               " SET value=excluded.value, updated=excluded.updated", (f"{section}.{name}", value, _iso(now_local())))
+    db.commit()
+
+
+def send_alert(cfg, db, subject, body, force=False):
+    """Email an alert through the local sendmail. Never raises; returns what happened.
+    The same subject is not re-sent within repeat_hours unless force=True."""
+    a = cfg["alerts"]
+    to = a.get("email_to", "").strip()
+    if not to:
+        return "no address"
+    now = now_local()
+    if not force:
+        cutoff = _iso(now - dt.timedelta(hours=a.getfloat("repeat_hours")))
+        if db.execute("SELECT 1 FROM alerts WHERE subject=? AND ts>=? AND result='sent'", (subject, cutoff)).fetchone():
+            return "already sent"
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["Subject"], msg["To"] = f"[modem_check] {subject}", to
+    if a.get("email_from", "").strip():
+        msg["From"] = a["email_from"].strip()
+    msg.set_content(body + f"\n\n-- modem_check on {socket.gethostname()}, {now:%Y-%m-%d %H:%M %Z}\n")
+    try:
+        r = subprocess.run([a.get("sendmail") or "/usr/sbin/sendmail", "-t", "-oi"], input=msg.as_bytes(),
+                           capture_output=True, timeout=60)
+        result = "sent" if r.returncode == 0 else \
+            f"failed: sendmail exit {r.returncode}: {r.stderr.decode(errors='replace').strip()}"[:300]
+    except Exception as exc:
+        result = f"failed: {type(exc).__name__}: {exc}"[:300]
+    db.execute("INSERT INTO alerts (ts, to_addr, subject, result) VALUES (?,?,?,?)", (_iso(now), to, subject, result))
+    db.commit()
+    print(f"  alert email {result}: {subject}")
+    return result
+
+
 def _iso(t):
     return t.isoformat(sep=" ") if t else None
 
@@ -556,7 +629,9 @@ def _poll(cfg, no_tests, trigger):
         print(f"{ts} modem poll failed: {exc}", file=sys.stderr)
 
     if not no_tests:
-        record_pings(cfg, db, "full run")
+        pings = record_pings(cfg, db, "full run")
+        if poll_id is not None and pings and all(p["received"] == 0 for p in pings):
+            maybe_autoreboot(cfg, db, poll_id)
         try:
             s = run_speedtest(cfg)
         except Exception as exc:  # record the failure; never lose the rest of the run
@@ -569,6 +644,101 @@ def _poll(cfg, no_tests, trigger):
         db.commit()
         print(f"  speed: {s['down_mbps']} down / {s['up_mbps']} up Mbps, latency {s['latency_ms']} ms"
               + (f" ({s['error']})" if s["error"] else ""))
+
+
+def upstream_stuck(db, poll_id):
+    """True when the poll listed upstream channels and none of them was locked."""
+    locked = [r[0] for r in db.execute("SELECT locked FROM upstream WHERE poll_id=?", (poll_id,))]
+    return bool(locked) and not any(locked)
+
+
+def stuck_since(db, poll_id):
+    """Time of the first poll in the unbroken run of stuck polls ending at poll_id (None if not stuck).
+    Polls that could not reach the modem are skipped, not counted as a break."""
+    first = None
+    for pid, ts in db.execute("SELECT id, ts FROM polls WHERE ok=1 AND id<=? ORDER BY id DESC", (poll_id,)):
+        if not upstream_stuck(db, pid):
+            break
+        first = ts
+    return dt.datetime.fromisoformat(first) if first else None
+
+
+def maybe_autoreboot(cfg, db, poll_id, now=None, reboot_fn=None):
+    """Called after a full run whose pings all failed. Returns what it did (for tests and the log)."""
+    apply_settings(cfg, db)
+    a = cfg["autoreboot"]
+    mode = a.get("mode", "off").strip().lower()
+    if mode not in ("dry-run", "on"):
+        return "off"
+    now = now or now_local()
+    since = stuck_since(db, poll_id)
+    if since is None:
+        return "not stuck"
+    stuck_min = (now - since).total_seconds() / 60
+    if stuck_min < a.getfloat("stuck_min"):
+        print(f"  upstream unlocked for {stuck_min:.0f} min; reboot after {a.getfloat('stuck_min'):g}")
+        return "waiting"
+    recent = [dt.datetime.fromisoformat(r[0]) for r in
+              db.execute("SELECT ts FROM reboots WHERE result IS NULL OR result NOT LIKE 'failed%'")]
+    if any((now - t).total_seconds() / 60 < a.getfloat("min_interval_min") for t in recent):
+        print("  upstream stuck, but the modem was rebooted recently; not rebooting again yet")
+        return "cooldown"
+    if sum((now - t).total_seconds() < 86400 for t in recent) >= a.getint("max_per_day"):
+        print(f"  upstream stuck, but {a.getint('max_per_day')} reboots already in the last 24 h")
+        send_alert(cfg, db, "Modem stuck, reboot limit reached",
+                   f"All upstream channels are unlocked and pings are failing (since {since:%H:%M}), but the modem "
+                   f"was already rebooted {a.getint('max_per_day')} times in the last 24 hours, so it was not "
+                   "rebooted again. It may need a manual power cycle or a call to the ISP.")
+        return "daily limit"
+    reason = f"all upstream channels unlocked and pings failing for {stuck_min:.0f} min (since {since:%H:%M})"
+    if mode == "dry-run":
+        db.execute("INSERT INTO reboots (ts, mode, reason, result) VALUES (?,?,?,?)",
+                   (_iso(now), mode, reason, "not sent (dry run)"))
+        db.commit()
+        print(f"  DRY RUN: would reboot the modem: {reason}")
+        send_alert(cfg, db, "Modem stuck (dry run: not rebooted)",
+                   f"Auto-reboot is in dry-run mode, so nothing was sent. It would have rebooted the modem because "
+                   f"{reason}.\n\nSwitch auto-reboot to On in the dashboard's Settings to let it act.")
+        return "dry-run"
+    try:
+        if reboot_fn is None:
+            m = cfg["modem"]
+            reboot_fn = Modem(m["host"], m["username"], m["password"], m.get("interface", ""),
+                              m.get("cert_sha256", "")).reboot
+        resp = reboot_fn()
+        result = "sent" + (f": {resp[:200]}" if resp else "")
+    except Exception as exc:
+        result = f"failed: {type(exc).__name__}: {exc}"[:300]
+    db.execute("INSERT INTO reboots (ts, mode, reason, result) VALUES (?,?,?,?)", (_iso(now), mode, reason, result))
+    if not result.startswith("failed"):
+        db.execute("INSERT INTO notes (ts, text, added) VALUES (?,?,?)",
+                   (_iso(now), f"Automatic modem reboot: {reason}", _iso(now)))
+    db.commit()
+    print(f"  auto-reboot {result}: {reason}")
+    if result.startswith("failed"):
+        send_alert(cfg, db, "Modem stuck, automatic reboot FAILED",
+                   f"Tried to reboot the modem because {reason}, but the reboot could not be sent:\n{result}\n\n"
+                   "It will try again on the next check.")
+    else:
+        send_alert(cfg, db, "Modem rebooted automatically",
+                   f"The modem was rebooted because {reason}.\n\nThis email was queued during the outage and "
+                   "sent once the connection came back.")
+    return result
+
+
+def cmd_reboot(cfg, args):
+    if not args.yes and input("Reboot the modem now? Internet drops for a few minutes. [y/N] ").lower() != "y":
+        return
+    m = cfg["modem"]
+    with run_lock(cfg):
+        resp = Modem(m["host"], m["username"], m["password"], m.get("interface", ""), m.get("cert_sha256", "")).reboot()
+        db = open_db(cfg)
+        now = now_local()
+        db.execute("INSERT INTO reboots (ts, mode, reason, result) VALUES (?,?,?,?)",
+                   (_iso(now), "manual", "reboot command", "sent" + (f": {resp[:200]}" if resp else "")))
+        db.execute("INSERT INTO notes (ts, text, added) VALUES (?,?,?)", (_iso(now), "Modem rebooted (reboot command)", _iso(now)))
+        db.commit()
+    print("reboot sent" + (f" (modem replied: {resp[:200]})" if resp else ""))
 
 
 def cmd_ping(cfg, args):
@@ -634,6 +804,8 @@ def main(argv=None):
     p.add_argument("--no-tests", action="store_true", help="only read the modem; skip ping and speed test")
     p.add_argument("--trigger", default="manual", help="why this run happened (recorded with the results)")
     sub.add_parser("ping")
+    p = sub.add_parser("reboot")
+    p.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     p = sub.add_parser("note")
     p.add_argument("text")
     p.add_argument("--at", help="when it happened, e.g. '2026-10-08 14:37' (default: now)")
@@ -649,7 +821,7 @@ def main(argv=None):
         from report import cmd_report
         cmd_report(cfg, args)
     else:
-        {"poll": cmd_poll, "ping": cmd_ping, "note": cmd_note, "check": cmd_check}[args.cmd](cfg, args)
+        {"poll": cmd_poll, "ping": cmd_ping, "note": cmd_note, "check": cmd_check, "reboot": cmd_reboot}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":

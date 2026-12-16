@@ -81,6 +81,7 @@ python3 modem_check.py poll                  # full run: modem + ping + speed te
 python3 modem_check.py poll --no-tests       # modem only
 python3 modem_check.py ping                  # ping test; starts a full run if the line looks unhealthy
 python3 modem_check.py note "Tech visit: replaced drop" --at "2026-10-06 10:00"
+python3 modem_check.py reboot                # reboot the modem now (asks first; --yes to skip)
 python3 modem_check.py report --pdf          # everything so far -> reports/*.html + .pdf
 python3 modem_check.py report --since 2026-10-09 --until 2026-10-10 --pdf
 python3 dashboard.py --port 8520                  # dashboard on 127.0.0.1 (also installed as a service)
@@ -97,6 +98,10 @@ python3 dashboard.py --port 8520                  # dashboard on 127.0.0.1 (also
 | `[tests] download_bytes`, `upload_bytes`, `speedtest_timeout` | 100 MB, 25 MB, 30 s | Speed test size and time cap |
 | `[tests] upload_outage_mbps`, `ping_outage_loss_pct` | 1, 50 | What counts as an outage in the report |
 | `[tests] ping_trigger_ms`, `trigger_cooldown_min` | 100, 10 | When a ping test starts an extra full run |
+| `[autoreboot] mode` | off | `off`, `dry-run` (log what it would do) or `on`; see [Automatic reboot](#automatic-reboot). The dashboard's Settings page overrides it |
+| `[autoreboot] stuck_min`, `min_interval_min`, `max_per_day` | 10, 120, 3 | How long the modem must be stuck, and limits on how often it is rebooted |
+| `[alerts] email_to`, `email_from` | (none) | Where alert emails go; also set on the dashboard's Settings page |
+| `[alerts] sendmail`, `repeat_hours` | /usr/sbin/sendmail, 6 | Local mail command; the same alert isn't re-sent within this many hours |
 | `[ranges] …` | DS power −15…+15 dBmV, SNR ≥ 33 dB, US power 35…51 dBmV | Reference ranges flagged in outage snapshots |
 
 ## How the measurements work
@@ -120,6 +125,40 @@ Notes:
   counting failed decodes on a channel it can't receive).
 - The modem's clock may differ from local time; each poll records the difference and the report shows
   event times both as logged and converted.
+
+## Automatic reboot
+
+Sometimes the SB8200 gets stuck: **every upstream channel is unlocked**, nothing gets through, and the
+status page still says *Operational*. It stays that way until it is rebooted. (On 2026-12-15 that lasted
+an hour, until a manual reboot.) With `[autoreboot] mode = on`, the tool reboots the modem itself when:
+
+- a full run's ping test gets no replies at all, **and**
+- every full run for at least `stuck_min` (10) minutes found all upstream channels unlocked, **and**
+- the last automatic reboot was at least `min_interval_min` (120) minutes ago, with no more than
+  `max_per_day` (3) in 24 hours.
+
+Each failed ping test starts a full run (no more than once per `trigger_cooldown_min`), so a stuck modem
+is usually rebooted 10 to 15 minutes after the outage starts.
+
+"Config File Rejected due to Invalid or Unexpected TLV 11" is **not** used as a trigger. The modem
+logs it every time it registers, including right after a reboot that fixed things.
+
+Every decision goes in the `reboots` table, and each reboot sent is added to the report as a note.
+Start with `mode = dry-run` to see what it would have done. The reboot is the modem web UI's Reboot button
+(`setter.xml` function 8).
+
+### Dashboard settings and email alerts
+
+The dashboard's **Settings** page (`/settings`) turns auto-reboot off, to dry-run, or on, and sets the
+alert email address. It also has a **Send test email** button and lists recent reboots and alerts. These
+settings are stored in the database and override `config.ini`. There is no login: anyone on the LAN who
+can open the dashboard can change them. Posts from other web sites are refused.
+
+Alerts go out through the computer's own mail system (`/usr/sbin/sendmail`, provided by Postfix or a
+similar MTA), so no password is stored here. An alert is sent when the modem is rebooted automatically,
+when a reboot fails, when it is stuck but the daily reboot limit has been reached, and, in dry-run mode,
+when it would have rebooted. While the line is down, the mail system keeps the message queued and sends
+it once the connection is back.
 
 ## Reaching the modem through your router
 
