@@ -113,7 +113,7 @@ All tests run one after another (a shared lock keeps a ping from measuring a spe
 | Ping | `ping -c 10 -i 0.5 -W 2` to each target; records loss and min/avg/max RTT |
 | Download | `curl` GETs of 25 MB blocks from `speed.cloudflare.com/__down` until 100 MB or 30 s; Mbps = bytes × 8 ÷ time |
 | Upload | One `curl` POST of 25 MB of random data to `speed.cloudflare.com/__up`, capped at 30 s; failures record curl's error (timed out, connection reset, …) |
-| Modem | `xml/getter.xml` functions 1, 6, 9, 10, 11, 13, 19 after an encrypted login via `xml/setter.xml` (fun 15); logs out after each run |
+| Modem | `xml/getter.xml` functions 1, 6, 9, 10, 11, 13, 19 after an encrypted login via `xml/setter.xml` (fun 15); logs out after each run ([how the modem's web interface works](docs/modem-web-api.md)) |
 
 Notes:
 - Single-connection tests can read lower than multi-connection tests (e.g. Ookla) on fast lines.
@@ -145,7 +145,7 @@ logs it every time it registers, including right after a reboot that fixed thing
 
 Every decision goes in the `reboots` table, and each reboot sent is added to the report as a note.
 Start with `mode = dry-run` to see what it would have done. The reboot is the modem web UI's Reboot button
-(`setter.xml` function 8).
+(`setter.xml` function 8; see [the modem web interface](docs/modem-web-api.md)).
 
 ### Dashboard settings and email alerts
 
