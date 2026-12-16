@@ -97,9 +97,10 @@ python3 dashboard.py --port 8520                  # dashboard on 127.0.0.1 (also
 | `[tests] ping_targets`, `ping_count` | google.com, 10 | Ping test |
 | `[tests] download_bytes`, `upload_bytes`, `speedtest_timeout` | 100 MB, 25 MB, 30 s | Speed test size and time cap |
 | `[tests] upload_outage_mbps`, `ping_outage_loss_pct` | 1, 50 | What counts as an outage in the report |
-| `[tests] ping_trigger_ms`, `trigger_cooldown_min` | 100, 10 | When a ping test starts an extra full run |
+| `[tests] ping_trigger_ms`, `trigger_cooldown_min`, `outage_cooldown_min` | 100, 10, 4 | When a ping test starts an extra full run; the shorter cooldown applies when it got no replies at all |
 | `[autoreboot] mode` | off | `off`, `dry-run` (log what it would do) or `on`; see [Automatic reboot](#automatic-reboot). The dashboard's Settings page overrides it |
 | `[autoreboot] stuck_min`, `min_interval_min`, `max_per_day` | 10, 120, 3 | How long the modem must be stuck, and limits on how often it is rebooted |
+| `[autoreboot] check_ip` | 1.1.1.1 | Pinged by IP address before a reboot; if it answers, only name lookups are failing and the modem is left alone. Empty = skip this check |
 | `[alerts] email_to`, `email_from` | (none) | Where alert emails go; also set on the dashboard's Settings page |
 | `[alerts] sendmail`, `repeat_hours` | /usr/sbin/sendmail, 6 | Local mail command; the same alert isn't re-sent within this many hours |
 | `[ranges] …` | DS power −15…+15 dBmV, SNR ≥ 33 dB, US power 35…51 dBmV | Reference ranges flagged in outage snapshots |
@@ -128,29 +129,41 @@ Notes:
 
 ## Automatic reboot
 
-Sometimes the SB8200 gets stuck: **every upstream channel is unlocked**, nothing gets through, and the
-status page still says *Operational*. It stays that way until it is rebooted. (On 2026-12-15 that lasted
-an hour, until a manual reboot.) With `[autoreboot] mode = on`, the tool reboots the modem itself when:
+The SB8200 sometimes gets stuck in a way only a reboot fixes, while its status page still says *Operational*.
+Two kinds have been seen on 2026-12-15:
 
-- a full run's ping test gets no replies at all, **and**
-- every full run for at least `stuck_min` (10) minutes found all upstream channels unlocked, **and**
+- **Every upstream channel unlocked** (13:57 to 14:56, until a manual reboot).
+- **Everything looks fine but nothing gets through** (22:03 to 22:21). Spectrum's equipment aborted the
+  modem's ranging, the modem re-registered within a minute with every channel locked at normal levels, and
+  still no traffic passed until it was rebooted by hand.
+
+With `[autoreboot] mode = on`, the tool reboots the modem itself when:
+
+- a full run's ping test gets no replies at all, while the same run could still log in to the modem (so the
+  problem is past the modem, not in your own network), **and**
+- for at least `stuck_min` (10) minutes, every ping test got no replies, or every full run found all
+  upstream channels unlocked, **and**
+- `check_ip` (1.1.1.1) doesn't answer a ping either (if it does, the internet works and only name lookups
+  are failing, which a modem reboot won't fix), **and**
 - the last automatic reboot was at least `min_interval_min` (120) minutes ago, with no more than
   `max_per_day` (3) in 24 hours.
 
-Each failed ping test starts a full run (no more than once per `trigger_cooldown_min`), so a stuck modem
-is usually rebooted 10 to 15 minutes after the outage starts.
+A ping test that gets no replies starts a full run unless one ran in the last `outage_cooldown_min` (4)
+minutes, so during an outage every 5-minute ping takes modem readings. A stuck modem is usually rebooted
+10 to 15 minutes after the outage starts.
 
 "Config File Rejected due to Invalid or Unexpected TLV 11" is **not** used as a trigger. The modem
 logs it every time it registers, including right after a reboot that fixed things.
 
-Every decision goes in the `reboots` table, and each reboot sent is added to the report as a note.
-Start with `mode = dry-run` to see what it would have done. The reboot is the modem web UI's Reboot button
+Every decision during an outage goes in the `reboots` table, including the times it waited or held back
+(`skipped: …`), and each reboot sent is added to the report as a note. Start with `mode = dry-run` to see what
+it would have done. The reboot is the modem web UI's Reboot button
 (`setter.xml` function 8; see [the modem web interface](docs/modem-web-api.md)).
 
 ### Dashboard settings and email alerts
 
 The dashboard's **Settings** page (`/settings`) turns auto-reboot off, to dry-run, or on, and sets the
-alert email address. It also has a **Send test email** button and lists recent reboots and alerts. These
+alert email address. It also has a **Send test email** button and lists recent reboot decisions and alerts. These
 settings are stored in the database and override `config.ini`. There is no login: anyone on the LAN who
 can open the dashboard can change them. Posts from other web sites are refused.
 

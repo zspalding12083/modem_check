@@ -82,8 +82,9 @@ a {{ color: inherit; }}
 <form method="post" action="/settings">
 <fieldset><legend>Automatic modem reboot</legend>
 {modes}
-<p class="hint">Reboots the modem when every upstream channel has been unlocked and pings have failed for
-{stuck_min} minutes or more. At most once every {interval} minutes and {per_day} times a day.</p>
+<p class="hint">Reboots the modem when pings have got no replies for {stuck_min} minutes or more while the modem
+itself still answers (whether its channels look locked or not), unless {check_ip} still answers, which means only
+name lookups are failing. At most once every {interval} minutes and {per_day} times a day.</p>
 </fieldset>
 <fieldset><legend>Alert email</legend>
 <label>Send alerts to <input type="email" name="email_to" value="{email_to}" placeholder="you@example.com"></label>
@@ -98,7 +99,7 @@ its queue and go out when the connection is back. Leave the address empty for no
 <button class="secondary" {test_disabled}>Send test email</button>
 <span class="hint">{test_hint}</span>
 </form>
-<h2>Recent reboots</h2>{reboots}
+<h2>Recent reboot decisions</h2>{reboots}
 <h2>Recent alert emails</h2>{alerts}
 <p class="hint">Anyone on the home network who can open this dashboard can change these settings.</p>
 </body></html>"""
@@ -178,6 +179,7 @@ class Handler(BaseHTTPRequestHandler):
         return SETTINGS_PAGE.format(
             msg=f'<div class="msg {msg[0]}">{html.escape(msg[1])}</div>' if msg else "",
             modes=modes, stuck_min=a["stuck_min"], interval=a["min_interval_min"], per_day=a["max_per_day"],
+            check_ip=html.escape(a.get("check_ip", "") or "the check address"),
             email_to=html.escape(to), email_from=html.escape(al.get("email_from", "")),
             sendmail=html.escape(al.get("sendmail", "")),
             test_disabled="" if to else "disabled",

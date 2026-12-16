@@ -20,6 +20,7 @@ class AutoReboot(unittest.TestCase):
         self.cfg.read_dict(m.DEFAULTS)
         self.cfg["autoreboot"]["mode"] = "on"
         self.sent = 0
+        self.ip_answers = False
 
     def poll(self, minutes, locked):
         ts = T0 + dt.timedelta(minutes=minutes)
@@ -29,11 +30,20 @@ class AutoReboot(unittest.TestCase):
                             (pid, "ATDMA", ch, int(locked)))
         return pid, ts
 
+    def ping(self, minutes, received):
+        ts = T0 + dt.timedelta(minutes=minutes)
+        self.db.execute("INSERT INTO pings (ts, target, sent, received) VALUES (?,?,?,?)",
+                        (ts.isoformat(sep=" "), "google.com", 10, received))
+
     def run_check(self, pid, ts):
         def fake():
             self.sent += 1
             return ""
-        return m.maybe_autoreboot(self.cfg, self.db, pid, now=ts, reboot_fn=fake)
+        return m.maybe_autoreboot(self.cfg, self.db, pid, now=ts, reboot_fn=fake,
+                                  ip_ping_fn=lambda: self.ip_answers)
+
+    def decisions(self):
+        return [r[0] for r in self.db.execute("SELECT result FROM reboots ORDER BY id")]
 
     def test_healthy_upstream_never_reboots(self):
         self.poll(0, True)
@@ -77,7 +87,7 @@ class AutoReboot(unittest.TestCase):
     def test_failed_send_is_logged_and_retried(self):
         self.poll(0, False)
         pid, ts = self.poll(15, False)
-        r = m.maybe_autoreboot(self.cfg, self.db, pid, now=ts, reboot_fn=lambda: 1 / 0)
+        r = m.maybe_autoreboot(self.cfg, self.db, pid, now=ts, reboot_fn=lambda: 1 / 0, ip_ping_fn=lambda: False)
         self.assertTrue(r.startswith("failed"))
         self.assertEqual(self.run_check(*self.poll(25, False)), "sent")
 
@@ -89,8 +99,91 @@ class AutoReboot(unittest.TestCase):
         with self.assertRaises(KeyError):
             m.save_setting(self.db, "modem", "password", "x")
 
+    def test_no_traffic_with_locked_channels_like_dec_15_evening(self):
+        # 22:03-22:25 on 2026-12-15: the modem re-registered, reported Operational with every channel
+        # locked, but nothing got through. (T0 is 13:57, so minutes here are offsets from that.)
+        self.ping(484, 10)                                                   # 22:01, fine
+        self.poll(484, True)
+        self.ping(490, 0)                                                    # 22:07, no replies
+        self.assertEqual(self.run_check(*self.poll(490, True)), "waiting")
+        self.ping(495, 0)                                                    # 22:12
+        self.assertEqual(self.run_check(*self.poll(495, True)), "waiting")
+        self.ping(500, 0)                                                    # 22:17
+        self.assertEqual(self.run_check(*self.poll(500, True)), "sent")
+        self.assertEqual(self.sent, 1)
+        reason = self.db.execute("SELECT reason FROM reboots WHERE result LIKE 'sent%'").fetchone()[0]
+        self.assertIn("upstream channels locked", reason)
+
+    def test_a_ping_reply_resets_the_clock(self):
+        self.ping(0, 0)
+        self.ping(5, 10)
+        self.ping(10, 0)
+        self.assertEqual(self.run_check(*self.poll(15, True)), "waiting")
+
+    def test_dns_only_failure_does_not_reboot(self):
+        self.ping(0, 0)
+        self.ping(15, 0)
+        self.ip_answers = True
+        self.assertEqual(self.run_check(*self.poll(15, True)), "ip ok")
+        self.assertEqual(self.sent, 0)
+
+    def test_every_decision_is_logged_and_skips_do_not_count_as_reboots(self):
+        self.ping(0, 0)
+        self.assertEqual(self.run_check(*self.poll(0, True)), "waiting")
+        self.ping(5, 0)
+        self.assertEqual(self.run_check(*self.poll(5, True)), "waiting")
+        self.ping(10, 0)
+        self.assertEqual(self.run_check(*self.poll(10, True)), "sent")
+        self.assertEqual([d.split(" (")[0] for d in self.decisions()],
+                         ["skipped: waiting", "skipped: waiting", "sent"])
+
     def test_reboot_code_is_not_factory_reset(self):
         self.assertEqual(m.FUN_REBOOT, 8)
+
+
+class PingTrigger(unittest.TestCase):
+    """The 5-minute ping test starts a full run; during a total outage the cooldown is shorter."""
+
+    def setUp(self):
+        import contextlib
+        import sqlite3
+        self.db = sqlite3.connect(":memory:")
+        self.db.executescript(m.SCHEMA)
+        self.cfg = configparser.ConfigParser()
+        self.cfg.read_dict(m.DEFAULTS)
+        self.polls = []
+        self.received = 0
+        self.saved = {k: getattr(m, k) for k in ("open_db", "run_lock", "record_pings", "_poll", "now_local")}
+        m.open_db = lambda cfg: self.db
+        m.run_lock = lambda cfg: contextlib.nullcontext()
+        m.record_pings = lambda cfg, db, src: [{"target": "google.com", "sent": 10, "received": self.received,
+                                                "rtt_avg": None, "error": None}]
+        m._poll = lambda cfg, no_tests, why: self.polls.append(why)
+        m.now_local = lambda: T0
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(m, k, v)
+
+    def last_poll(self, minutes_ago):
+        ts = T0 - dt.timedelta(minutes=minutes_ago)
+        self.db.execute("INSERT INTO polls (ts, ok) VALUES (?,1)", (ts.isoformat(sep=" "),))
+
+    def test_total_outage_uses_short_cooldown(self):
+        self.last_poll(5)
+        m.cmd_ping(self.cfg, None)
+        self.assertEqual(len(self.polls), 1)
+
+    def test_total_outage_still_waits_a_few_minutes(self):
+        self.last_poll(2)
+        m.cmd_ping(self.cfg, None)
+        self.assertEqual(self.polls, [])
+
+    def test_partial_loss_keeps_normal_cooldown(self):
+        self.received = 7
+        self.last_poll(5)
+        m.cmd_ping(self.cfg, None)
+        self.assertEqual(self.polls, [])
 
 
 class Alerts(unittest.TestCase):

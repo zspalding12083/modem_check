@@ -41,11 +41,14 @@ DEFAULTS = {
         "speedtest_timeout": "30",
         "upload_outage_mbps": "1.0",
         # `ping` command: start a full poll when a ping test loses packets or averages above this,
-        # unless a full poll already ran within trigger_cooldown_min.
+        # unless a full poll already ran within trigger_cooldown_min. When the ping test gets no replies at all,
+        # the shorter outage_cooldown_min applies, so every 5-minute ping during an outage takes modem readings
+        # (and can lead to an automatic reboot).
         "ping_trigger_ms": "100",
         # Report: a ping test losing at least this % of packets counts toward an outage.
         "ping_outage_loss_pct": "50",
         "trigger_cooldown_min": "10",
+        "outage_cooldown_min": "4",
     },
     # Reference ranges used to flag readings in the report's outage snapshots (commonly published
     # guidance for DOCSIS 3.0/3.1 cable modems; adjust if your ISP gives you different numbers).
@@ -57,9 +60,11 @@ DEFAULTS = {
         "snr_drop_db": "4",                            # report SNR/MER drops at least this big (SB8200 reports SNR in ~3 dB steps)
     },
     "storage": {"db": "data/modem.db", "reports": "reports"},
-    # Reboot the modem when it is stuck: every upstream channel unlocked and the ping test failing,
-    # in every full run for at least stuck_min minutes. mode: off | dry-run (log what it would do) | on.
-    "autoreboot": {"mode": "off", "stuck_min": "10", "min_interval_min": "120", "max_per_day": "3"},
+    # Reboot the modem when it is stuck: for at least stuck_min minutes, every ping test got no replies (or every
+    # upstream channel was unlocked), while the modem itself still answers. Not when check_ip answers (then only
+    # name lookups are failing). mode: off | dry-run (log what it would do) | on.
+    "autoreboot": {"mode": "off", "stuck_min": "10", "min_interval_min": "120", "max_per_day": "3",
+                   "check_ip": "1.1.1.1"},
     # Email alerts, handed to the local mail system (Postfix's sendmail), which queues them while the
     # line is down. email_to empty = no alerts.
     "alerts": {"email_to": "", "email_from": "", "sendmail": "/usr/sbin/sendmail", "repeat_hours": "6"},
@@ -663,34 +668,84 @@ def stuck_since(db, poll_id):
     return dt.datetime.fromisoformat(first) if first else None
 
 
-def maybe_autoreboot(cfg, db, poll_id, now=None, reboot_fn=None):
-    """Called after a full run whose pings all failed. Returns what it did (for tests and the log)."""
+def offline_since(db, now):
+    """Time of the first ping test in the unbroken run of ping tests (at or before now) that got no replies
+    at all, or None if the latest ping test got a reply."""
+    first = None
+    for ts, received in db.execute("SELECT ts, received FROM pings ORDER BY id DESC"):
+        t = dt.datetime.fromisoformat(ts)
+        if t > now:
+            continue
+        if received:
+            break
+        first = t
+    return first
+
+
+def ip_ping_ok(cfg):
+    """True when the check_ip address (e.g. 1.1.1.1) answers: the internet works and only name lookups fail."""
+    ip = cfg["autoreboot"].get("check_ip", "").strip()
+    if not ip:
+        return False
+    p = run_ping(ip, 5, cfg["modem"].get("interface", ""))
+    print(f"  ping {ip}: {p['received']}/{p['sent']} received")
+    return p["received"] > 0
+
+
+def _log_decision(db, now, mode, reason, result):
+    db.execute("INSERT INTO reboots (ts, mode, reason, result) VALUES (?,?,?,?)", (_iso(now), mode, reason, result))
+    db.commit()
+
+
+def maybe_autoreboot(cfg, db, poll_id, now=None, reboot_fn=None, ip_ping_fn=None):
+    """Called after a full run whose pings all failed and that could log in to the modem (so the problem is
+    past the modem, not in the LAN). Reboots when, for at least stuck_min minutes, every ping test got no
+    replies or every upstream channel was unlocked. Every decision is logged in the reboots table.
+    Returns what it did (for tests and the log)."""
     apply_settings(cfg, db)
     a = cfg["autoreboot"]
     mode = a.get("mode", "off").strip().lower()
     if mode not in ("dry-run", "on"):
         return "off"
     now = now or now_local()
-    since = stuck_since(db, poll_id)
-    if since is None:
+    limit = a.getfloat("stuck_min")
+    unlocked = stuck_since(db, poll_id)
+    offline = offline_since(db, now)
+    starts = [t for t in (unlocked, offline) if t is not None]
+    if not starts:
+        _log_decision(db, now, mode, "no failed ping tests or unlocked upstream channels recorded", "skipped: not stuck")
         return "not stuck"
+    since = min(starts)
     stuck_min = (now - since).total_seconds() / 60
-    if stuck_min < a.getfloat("stuck_min"):
-        print(f"  upstream unlocked for {stuck_min:.0f} min; reboot after {a.getfloat('stuck_min'):g}")
+    if unlocked is not None:
+        what = "all upstream channels unlocked and pings failing"
+    else:
+        status = db.execute("SELECT cm_status FROM polls WHERE id=?", (poll_id,)).fetchone()
+        what = (f"no ping replies while the modem reports {status[0] if status and status[0] else 'no status'}"
+                " with upstream channels locked")
+    reason = f"{what} for {stuck_min:.0f} min (since {since:%H:%M})"
+    if stuck_min < limit:
+        print(f"  {reason}; reboot after {limit:g} min")
+        _log_decision(db, now, mode, reason, f"skipped: waiting ({limit:g} min needed)")
         return "waiting"
+    if (ip_ping_fn or (lambda: ip_ping_ok(cfg)))():
+        print(f"  {a.get('check_ip')} answers, so only name lookups fail; not rebooting the modem")
+        _log_decision(db, now, mode, reason, f"skipped: {a.get('check_ip')} answers (DNS problem, not the modem)")
+        return "ip ok"
     recent = [dt.datetime.fromisoformat(r[0]) for r in
-              db.execute("SELECT ts FROM reboots WHERE result IS NULL OR result NOT LIKE 'failed%'")]
+              db.execute("SELECT ts FROM reboots WHERE result LIKE 'sent%' OR result = 'not sent (dry run)'")]
     if any((now - t).total_seconds() / 60 < a.getfloat("min_interval_min") for t in recent):
-        print("  upstream stuck, but the modem was rebooted recently; not rebooting again yet")
+        print("  modem stuck, but it was rebooted recently; not rebooting again yet")
+        _log_decision(db, now, mode, reason, "skipped: rebooted recently")
         return "cooldown"
     if sum((now - t).total_seconds() < 86400 for t in recent) >= a.getint("max_per_day"):
-        print(f"  upstream stuck, but {a.getint('max_per_day')} reboots already in the last 24 h")
+        print(f"  modem stuck, but {a.getint('max_per_day')} reboots already in the last 24 h")
+        _log_decision(db, now, mode, reason, "skipped: daily limit reached")
         send_alert(cfg, db, "Modem stuck, reboot limit reached",
-                   f"All upstream channels are unlocked and pings are failing (since {since:%H:%M}), but the modem "
-                   f"was already rebooted {a.getint('max_per_day')} times in the last 24 hours, so it was not "
-                   "rebooted again. It may need a manual power cycle or a call to the ISP.")
+                   f"The modem is stuck ({reason}), but it was already rebooted {a.getint('max_per_day')} times "
+                   "in the last 24 hours, so it was not rebooted again. It may need a manual power cycle or a "
+                   "call to the ISP.")
         return "daily limit"
-    reason = f"all upstream channels unlocked and pings failing for {stuck_min:.0f} min (since {since:%H:%M})"
     if mode == "dry-run":
         db.execute("INSERT INTO reboots (ts, mode, reason, result) VALUES (?,?,?,?)",
                    (_iso(now), mode, reason, "not sent (dry run)"))
@@ -754,7 +809,9 @@ def cmd_ping(cfg, args):
         return
     last = db.execute("SELECT MAX(ts) FROM polls").fetchone()[0]
     since = (now_local() - dt.datetime.fromisoformat(last)).total_seconds() / 60 if last else None
-    if since is not None and since < t.getfloat("trigger_cooldown_min"):
+    no_replies = all(p["received"] == 0 for p in results)
+    cooldown = t.getfloat("outage_cooldown_min" if no_replies else "trigger_cooldown_min")
+    if since is not None and since < cooldown:
         print(f"  ping looks unhealthy, but a full run already happened {since:.0f} min ago")
         return
     p = bad[0]
