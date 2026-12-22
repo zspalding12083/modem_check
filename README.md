@@ -23,8 +23,8 @@ upstream channels losing lock), where the ISP needed evidence collected while th
 - Serves a dashboard on your LAN and produces HTML/PDF reports with an outage summary, per-outage
   snapshots, charts, and daily speed/ping summaries. Wording sticks to what was measured.
 
-Tested with an SB8200 (hardware 3.0, firmware AC01.01.008_122722_8200.03.07.733) on Ubuntu 22.04
-(Orange Pi 5) and Ubuntu 26.04, Python 3.10+. Other firmware versions may use different pages.
+Tested with an SB8200 (hardware 3.0, firmware AC01.01.008_122722_8200.03.07.733) on an Orange Pi 5
+(Ubuntu 22.04, then Armbian 26.11 on Ubuntu 26.04) and an Ubuntu 26.04 desktop, Python 3.10 to 3.14. Other firmware versions may use different pages.
 
 ## Screenshots
 
@@ -49,17 +49,46 @@ Seven days of real data from the dashboard (identifiers replaced with documentat
 ## Setup
 
 ```bash
+sudo apt install git curl iputils-ping python3-requests python3-cryptography python3-matplotlib
 git clone https://github.com/zspalding12083/modem_check.git ~/modem_check
 cd ~/modem_check
-pip3 install --user requests cryptography matplotlib
 cp config.example.ini config.ini && chmod 600 config.ini   # then edit: modem password, interface
+ip -br link                                                  # find the wired NIC's name for `interface`
 python3 modem_check.py check                                 # test the login; prints the modem's certificate fingerprint
 python3 -m unittest discover -s tests                        # parser tests against saved sample pages
 ```
 
-`curl` and `ping` must be installed. PDFs need Chrome/Chromium; if a snap-packaged Chromium does not
-start (some ARM boards), `pip3 install --user playwright && python3 -m playwright install chromium`
-provides a headless build that is found automatically.
+On Ubuntu 24.04 and later (and Debian 12+), `pip3 install --user` is blocked for the system Python
+("externally-managed-environment"), so install the Python libraries from apt as above. On older
+releases `pip3 install --user requests cryptography matplotlib` works too.
+
+The wired NIC isn't always `eth0`: Armbian names the Orange Pi 5's port `end0`, and desktops often use
+`enp…`. If `interface` names a NIC that doesn't exist, every ping and speed test fails.
+
+### PDFs
+
+PDFs (`report --pdf` and the dashboard's **Download PDF**) need Chrome/Chromium. If a snap-packaged
+Chromium does not start (some ARM boards), use Playwright's headless build, which is found
+automatically in `~/.cache/ms-playwright`:
+
+```bash
+sudo apt install pipx && pipx install playwright      # or: pip3 install --user playwright on older releases
+playwright install chromium-headless-shell
+```
+
+Playwright's download doesn't include the system libraries it needs. Without them PDFs fail
+(the dashboard's Download PDF returns an error) while everything else keeps working. Install them:
+
+```bash
+sudo apt install libnss3 libnspr4 libatk1.0-0t64 libatspi2.0-0t64 libxcomposite1 libxdamage1 \
+  libxfixes3 libxrandr2 libgbm1 libxkbcommon0 libasound2t64 fonts-liberation
+```
+
+(On releases before Ubuntu 24.04, drop the `t64` from the package names.) To check that nothing is missing:
+
+```bash
+ldd ~/.cache/ms-playwright/chromium_headless_shell-*/chrome-*/chrome-headless-shell | grep "not found"
+```
 
 If `check` cannot reach the modem, see [Reaching the modem through your router](#reaching-the-modem-through-your-router).
 
@@ -72,6 +101,26 @@ systemctl --user daemon-reload
 systemctl --user enable --now modem-check.timer modem-ping.timer modem-dashboard.service
 loginctl enable-linger "$USER"     # keep running when you are logged out
 ```
+
+### Moving to a new machine or reinstalling
+
+Restoring the old home directory, or copying `~/modem_check` across, brings back the code, `config.ini`
+and `data/modem.db` (all history plus the dashboard's Settings). It does not bring back the system
+packages. After a reinstall:
+
+1. Install the apt packages from [Setup](#setup), and the [PDF libraries](#pdfs) if you use Playwright's
+   Chromium. A restored `~/.cache/ms-playwright` still needs those libraries.
+2. Check `interface` in `config.ini` against `ip -br link`. The NIC name can change between OS images.
+3. Re-link and enable the systemd units and run `loginctl enable-linger "$USER"` (above). If you
+   opened the dashboard to the LAN, the `systemctl --user edit` override lives in `~/.config/systemd/user`,
+   so it comes back only if that folder did.
+4. Set up the mail system again if you use [email alerts](#dashboard-settings-and-email-alerts), then use
+   **Send test email** on the Settings page.
+5. Check the whole setup: `python3 modem_check.py check`, `python3 modem_check.py report --since $(date +%F) --pdf`,
+   and `systemctl --user list-timers 'modem*'`.
+
+Armbian keeps the journal in memory only (`Storage=volatile`), so `journalctl --user` may show nothing.
+Use `systemctl --user status modem-check.service` for the last run's result.
 
 ## Commands
 
@@ -172,6 +221,11 @@ similar MTA), so no password is stored here. An alert is sent when the modem is 
 when a reboot fails, when it is stuck but the daily reboot limit has been reached, and, in dry-run mode,
 when it would have rebooted. While the line is down, the mail system keeps the message queued and sends
 it once the connection is back.
+
+Many ISPs block outgoing mail on port 25, and big providers often reject mail sent straight from a home
+connection. If test emails don't arrive, point Postfix at a relay you have an account with (for
+example `relayhost = [smtp.mail.me.com]:587` with SASL login and `smtp_tls_security_level = encrypt`).
+The relay password then goes in `/etc/postfix/sasl_passwd` (root-only), not in this project.
 
 ## Reaching the modem through your router
 
